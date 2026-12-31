@@ -1,0 +1,14 @@
+[package]
+name = "sppanel-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/sppanel-rs"
+[dependencies]
+sppanel-core = { path = "../sppanel-core" }
+[[bin]]
+name = "sppanel"
+path = "src/main.rs"
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"
