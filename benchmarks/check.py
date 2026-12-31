@@ -1,75 +1,17 @@
-"""Same-host sparse kernel and independent dense estimator checks."""
+"""Independent dense estimator checks."""
 
 import json
-import math
-import platform
-import statistics
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
 import numpy as np
-import scipy
-from scipy import optimize, sparse
+from scipy import optimize
 from statsmodels.datasets import grunfeld
 
 
 def output(*args):
     return subprocess.check_output(args, text=True).strip()
-
-
-def kernel():
-    d = 128
-    n = d * d
-    i = np.arange(n)
-    col = np.column_stack(
-        [(i - d) % n, (i + d) % n, i // d * d + (i + 1) % d, i // d * d + (i - 1) % d]
-    )
-    w = sparse.csr_matrix(
-        (np.full(n * 4, 0.25), col.ravel(), np.arange(n + 1) * 4), shape=(n, n)
-    )
-    w.sort_indices()
-    expected = math.comb(24, 12) ** 2 / 4**24
-    results = {}
-
-    def record(name, runs):
-        assert len(runs) == 9
-        assert all(s == expected for _, s in runs), (name, runs, expected)
-        ns = [t for t, _ in runs]
-        results[name] = dict(
-            ns=ns, median_ns=statistics.median(ns), checksum=runs[0][1]
-        )
-
-    for name, exe in [("rust", "target/release/kernel"), ("clang", "target/reference")]:
-        lines = [line.split() for line in output(exe).splitlines()]
-        record(name, [(int(t), float(s)) for t, s in lines])
-    runs = []
-    for _ in range(10):
-        x = np.zeros(n)
-        x[0] = 1
-        start = time.perf_counter_ns()
-        for _ in range(24):
-            x = w @ x
-        runs.append((time.perf_counter_ns() - start, float(x[0])))
-    record("scipy", runs[1:])
-    speedup = {
-        k: results[k]["median_ns"] / results["rust"]["median_ns"]
-        for k in ("clang", "scipy")
-    }
-    return dict(
-        workload="24 CSR lags, 128x128 periodic rook lattice, unit impulse",
-        warmup=1,
-        host=platform.platform(),
-        arch=platform.machine(),
-        rust=output("rustc", "-V"),
-        clang=output("clang", "--version").splitlines()[0],
-        python=platform.python_version(),
-        numpy=np.__version__,
-        scipy=scipy.__version__,
-        results=results,
-        rust_speedup=speedup,
-    )
 
 
 def run(*args):
@@ -124,7 +66,7 @@ def dense(data, w, model, effects, dynamic):
         [0.0] if fe else [0.0, 1.0],
         method="Powell",
         bounds=bounds,
-        options=dict(xtol=1e-10, ftol=1e-13),
+        options={"xtol": 1e-10, "ftol": 1e-13},
     )
     assert fit.success
     if not fe:
@@ -244,7 +186,7 @@ def parity(folder):
                 b = (weights * x[ix]) @ y[ix] / ((weights * x[ix]) @ x[ix])
             else:
 
-                def loss(b):
+                def loss(b, ix=ix, weights=weights):
                     r = y[ix] - b * x[ix]
                     return weights @ np.maximum(0.35 * r, -0.65 * r)
 
@@ -288,9 +230,128 @@ def parity(folder):
     )
 
 
+def real_panels():
+    from measure import digest, summarize, table
+    from prepare import prepare
+
+    receipt = json.loads(Path("benchmarks/results.json").read_text())
+    assert receipt["runs"] >= 7 and set(receipt["cases"]) == {"states", "industry"}
+    for file, sha in receipt["sha256"].items():
+        assert digest(file) == sha and sha in Path("data/MANIFEST.md").read_text()
+    assert table(receipt) in Path("README.md").read_text()
+    for name, case in receipt["cases"].items():
+        y, x, w = prepare(name)
+        n, t = y.shape
+        path = Path("target") / name
+        assert (case["units"], case["periods"], case["rows"]) == (n, t, n * t)
+        saved = case["fit"]
+        ref = [*saved["coef"], saved["sigma2"]]
+        engines = case["engines"]
+        required = {"Rust", "Clang", "Stata Mata", "Python", "R"}
+        if name == "states":
+            required.add("Stata spxtregress")
+        assert set(engines) == required
+        baseline = engines["Rust"]["samples"][0]["estimate"]
+        for engine, summary in engines.items():
+            samples = summary["samples"]
+            assert len(samples) == receipt["runs"]
+            assert all(0 < s["compute_s"] < s["wall_s"] for s in samples)
+            assert summarize(samples, baseline) == summary
+            # Stata's built-in numerical optimizer stops at a different tolerance.
+            limit = 1e-8 if engine == "Stata spxtregress" else 1e-10
+            assert max(summary["max_abs"]) <= limit
+        for exe in ("../release/kernel", "../reference"):
+            line = subprocess.check_output([exe], cwd=path, text=True)
+            np.testing.assert_allclose(
+                np.fromstring(line.split(" ", 2)[2], sep=" "), ref, rtol=0, atol=1e-10
+            )
+        args = [
+            "panel",
+            "lag",
+            "fe",
+            "static",
+            n,
+            path / "edges.csv",
+            str(path / "panel.csv") + "::y,x",
+        ]
+        fit = run(*args, 2000, "--se=joint:3")
+        assert fit["observations"] == y.size and fit["balanced"]
+        np.testing.assert_allclose(
+            [*fit["coef"], fit["sigma2"]], baseline, rtol=0, atol=1e-10
+        )
+        beta, rho = fit["coef"]
+        m = np.linalg.inv(np.eye(n) - rho * w)
+        direct = beta * np.trace(m) / n
+        total = beta / (1 - rho)
+        np.testing.assert_allclose(
+            fit["impacts"][0]["estimate"],
+            [direct, total - direct, total],
+            rtol=0,
+            atol=1e-10,
+        )
+        np.testing.assert_allclose(
+            fit["impacts"][0]["sd"], saved["impacts"][0]["sd"], rtol=0, atol=1e-10
+        )
+        y -= y.mean(axis=1, keepdims=True)
+        x -= x.mean(axis=1, keepdims=True)
+        z = w @ y
+        e = y - beta * x - rho * z
+        xx = (x * x).sum()
+        rss = (e * e).sum()
+        df = n * (t - 1)
+        score = np.array([(x * e).sum(axis=0), (z * e).sum(axis=0)])
+        grad = score.sum(axis=1)
+        inputs = np.stack((x.ravel(), z.ravel()))
+        info = (inputs @ inputs.T - 2 * np.outer(grad, grad) / rss) * df / rss
+        info[1, 1] += (t - 1) * np.trace(w @ m @ w @ m)
+        bread = np.linalg.inv(info)
+        np.testing.assert_allclose(fit["covariance"], bread.ravel(), rtol=0, atol=1e-10)
+        efficient = (score - np.outer(grad, (e * e).sum(axis=0) / rss)) * df / rss
+        joint = bread @ efficient
+
+        def hac(series):
+            v = series @ series.T
+            for j in range(1, 4):
+                v += (1 - j / 4) * (
+                    series[:, j:] @ series[:, :-j].T + series[:, :-j] @ series[:, j:].T
+                )
+            return v
+
+        np.testing.assert_allclose(
+            fit["robust"]["covariance"], hac(joint).ravel(), rtol=0, atol=1e-10
+        )
+        if name != "states":
+            continue
+        u = x * e / xx
+        h = x * x / xx
+        cluster = u.sum(axis=1)
+        lev = h.sum(axis=1)
+        expected = {
+            "hc0": (u * u).sum(),
+            "hc1": (u * u).sum() * y.size / (df - 1),
+            "hc2": (u * u / (1 - h - 1 / t)).sum(),
+            "hc3": (u * u / (1 - h - 1 / t) ** 2).sum(),
+            "crv1": cluster @ cluster * n / (n - 1) * (y.size - 1) / (df - 1),
+            "crv2": (cluster**2 / (1 - lev)).sum(),
+            "crv3": ((cluster / (1 - lev)) ** 2).sum() * (n - 1) / n,
+            "hac:3": hac(u.sum(axis=0, keepdims=True))[0, 0],
+        }
+        for method, var in expected.items():
+            robust = run(*args, "--se=" + method)["robust"]
+            assert not robust["joint"]
+            np.testing.assert_allclose(robust["se"], [np.sqrt(var)], rtol=0, atol=1e-10)
+        wild = run(*args, "--se=wild:999")
+        assert wild == run(*args, "--se=wild:999") and wild["robust"]["se"][0] > 0
+        local = str(path / "local.csv") + "::east,north,log_output_per_worker,one"
+        for mode, extra in [("mean", ",unemp_centered"), ("0.5", "")]:
+            surface = run("local", 16, 40, mode, local + extra)
+            assert surface["converged"]
+            print(mode, surface["sweeps"], surface["bandwidths"])
+    print("Empirical fits, inference and benchmark receipts verified")
+
+
 if __name__ == "__main__":
+    real_panels()
     with tempfile.TemporaryDirectory() as tmp:
         parity(Path(tmp))
-    results = kernel()
-    Path("benchmarks/results.json").write_text(json.dumps(results, indent=2) + "\n")
-    print(json.dumps(results["rust_speedup"]))
+    print("Dense panel, impacts and local checks passed")

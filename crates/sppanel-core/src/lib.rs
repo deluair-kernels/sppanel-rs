@@ -1,4 +1,6 @@
 //! Spatial regression on row-major arrays. All indices are zero based.
+mod lag;
+pub use lag::*;
 mod local;
 mod panel;
 pub use local::*;
@@ -147,6 +149,10 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 fn chol(mut a: Vec<f64>, p: usize) -> Result<Vec<f64>> {
+    factor(&mut a, p)?;
+    Ok(a)
+}
+fn factor(a: &mut [f64], p: usize) -> Result<()> {
     for i in 0..p {
         for j in 0..=i {
             let s = a[i * p + j] - dot(&a[i * p..i * p + j], &a[j * p..j * p + j]);
@@ -156,9 +162,13 @@ fn chol(mut a: Vec<f64>, p: usize) -> Result<Vec<f64>> {
             a[i * p + j] = if i == j { s.sqrt() } else { s / a[j * p + j] };
         }
     }
-    Ok(a)
+    Ok(())
 }
 fn solve(l: &[f64], mut b: Vec<f64>) -> Vec<f64> {
+    substitute(l, &mut b);
+    b
+}
+fn substitute(l: &[f64], b: &mut [f64]) {
     let p = b.len();
     for i in 0..p {
         b[i] = (b[i] - dot(&l[i * p..i * p + i], &b[..i])) / l[i * p + i]
@@ -169,7 +179,6 @@ fn solve(l: &[f64], mut b: Vec<f64>) -> Vec<f64> {
         }
         b[i] /= l[i * p + i]
     }
-    b
 }
 fn minimize(mut a: f64, mut b: f64, f: impl Fn(f64) -> f64) -> f64 {
     let r = (5f64.sqrt() - 1.) / 2.;
@@ -191,6 +200,32 @@ fn minimize(mut a: f64, mut b: f64, f: impl Fn(f64) -> f64) -> f64 {
         }
     }
     (a + b) / 2.
+}
+
+fn rank_check(n: usize, p: usize, entry: impl Fn(usize, usize) -> f64) -> Result<f64> {
+    scaled_condition(nalgebra::DMatrix::from_fn(n, p, entry))
+}
+
+fn scaled_condition(mut a: nalgebra::DMatrix<f64>) -> Result<f64> {
+    if a.ncols() > a.nrows() {
+        return Err("more predictors than observations");
+    }
+    for mut col in a.column_iter_mut() {
+        let scale = col.norm();
+        if !scale.is_finite() || scale == 0. {
+            return Err("zero or overflowing column");
+        }
+        col /= scale;
+    }
+    let sv = a
+        .try_svd(false, false, 1e-14, 1000)
+        .ok_or("SVD failed")?
+        .singular_values;
+    let condition = sv.max() / sv.min();
+    if !condition.is_finite() || condition > 1e6 {
+        return Err("rank deficient or ill-conditioned design");
+    }
+    Ok(condition)
 }
 
 #[cfg(test)]

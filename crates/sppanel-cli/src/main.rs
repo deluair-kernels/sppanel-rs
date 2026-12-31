@@ -1,21 +1,84 @@
 use sppanel_core::*;
 use std::{env, fs};
-const HELP:&str="sppanel panel lag|durbin|error fe|re static|dynamic N edges.csv panel.csv [draws]\nsppanel local min max mean|quantile points.csv";
+const HELP:&str="sppanel panel lag|durbin|error fe|re static|dynamic N edges.csv panel.csv [draws] [--se=hc0|hc1|hc2|hc3|crv1|crv2|crv3|hac:L|joint:L|wild:B]\nsppanel local min max mean|quantile points.csv\nSelect CSV headers or JSON object fields with path::column1,column2,...";
 type Output<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-fn read(path: &str) -> Output<(usize, Vec<f64>)> {
-    let mut width = 0;
+fn number(cell: &str) -> Output<f64> {
+    let cell = cell.trim();
+    if ["", ".", "NA", "N/A", "NaN", "null"]
+        .iter()
+        .any(|s| cell.eq_ignore_ascii_case(s))
+    {
+        return Ok(f64::NAN);
+    }
+    let x: f64 = cell.parse()?;
+    if !x.is_finite() {
+        return Err("infinite value".into());
+    }
+    Ok(x)
+}
+fn read(input: &str) -> Output<(usize, Vec<f64>)> {
+    let (path, columns) = input
+        .split_once("::")
+        .map_or((input, vec![]), |(p, c)| (p, c.split(',').collect()));
     let mut data = vec![];
-    for line in fs::read_to_string(path)?.lines() {
-        let start = data.len();
-        for cell in line.split(',') {
-            data.push(cell.trim().parse::<f64>()?)
+    let mut width = columns.len();
+    if path.ends_with(".json") {
+        use serde_json::Value;
+        let rows: Vec<Value> = serde_json::from_slice(&fs::read(path)?)?;
+        for row in rows {
+            let start = data.len();
+            let mut push = |v: &Value| -> Output<()> {
+                data.push(match v {
+                    Value::Null => f64::NAN,
+                    Value::String(s) => number(s)?,
+                    _ => v.as_f64().ok_or("expected numeric field")?,
+                });
+                Ok(())
+            };
+            if columns.is_empty() {
+                for v in row.as_array().ok_or("select JSON fields with ::y,x")? {
+                    push(v)?;
+                }
+            } else {
+                for &key in &columns {
+                    push(row.get(key).ok_or("missing JSON field")?)?;
+                }
+            }
+            if width == 0 {
+                width = data.len() - start;
+            }
+            if width == 0 || data.len() - start != width {
+                return Err("ragged JSON".into());
+            }
         }
-        if width == 0 {
-            width = data.len()
+    } else {
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(!columns.is_empty())
+            .trim(csv::Trim::All)
+            .from_path(path)?;
+        let headers = reader.headers()?;
+        let mut ids = vec![];
+        if columns.is_empty() {
+            ids.extend(0..headers.len());
+        } else {
+            for col in columns {
+                let mut matches = headers.iter().enumerate().filter(|(_, s)| *s == col);
+                ids.push(matches.next().ok_or("unknown column")?.0);
+                if matches.next().is_some() {
+                    return Err("ambiguous CSV column".into());
+                }
+            }
         }
-        if data.len() - start != width {
-            return Err("ragged CSV".into());
+        width = ids.len();
+        let mut row = csv::StringRecord::new();
+        while reader.read_record(&mut row)? {
+            for &i in &ids {
+                data.push(number(&row[i])?);
+            }
         }
+    }
+    if data.is_empty() {
+        return Err("empty input".into());
     }
     Ok((width, data))
 }
@@ -27,7 +90,17 @@ fn index(v: f64, n: usize) -> Output<usize> {
     }
 }
 fn main() -> Output<()> {
-    let a: Vec<_> = env::args().collect();
+    let mut a: Vec<_> = env::args().collect();
+    let se = a
+        .last()
+        .and_then(|s| s.strip_prefix("--se="))
+        .map(String::from);
+    if se.is_some() {
+        if a.get(1).map(String::as_str) != Some("panel") {
+            return Err(HELP.into());
+        }
+        a.pop();
+    }
     match a.get(1).map(String::as_str) {
         Some("panel") if (8..=9).contains(&a.len()) => {
             let model = match a[2].as_str() {
@@ -66,17 +139,41 @@ fn main() -> Output<()> {
                 y.push(r[0]);
                 x.extend_from_slice(&r[1..])
             }
-            let fit = Panel {
+            let panel = Panel {
                 w: &w,
                 y: &y,
                 x: &x,
                 p: width - 1,
-            }
-            .fit(Spec {
+            };
+            let spec = Spec {
                 model,
                 effects,
                 dynamic,
-            })?;
+            };
+            let mut robust = "null".to_string();
+            let fit = if let Some(s) = se {
+                let method = match s.as_str() {
+                    "hc0" => Inference::Hc0,
+                    "hc1" => Inference::Hc1,
+                    "hc2" => Inference::Hc2,
+                    "hc3" => Inference::Hc3,
+                    "crv1" => Inference::Crv1,
+                    "crv2" => Inference::Crv2,
+                    "crv3" => Inference::Crv3,
+                    v if v.starts_with("hac:") => Inference::Hac(v[4..].parse()?),
+                    v if v.starts_with("joint:") => Inference::JointHac(v[6..].parse()?),
+                    v if v.starts_with("wild:") => Inference::Wild {
+                        draws: v[5..].parse()?,
+                        seed: 42,
+                    },
+                    _ => return Err(HELP.into()),
+                };
+                let (f, r) = panel.fit_robust(spec, method)?;
+                robust=serde_json::json!({"method":s,"joint":r.joint,"covariance":r.covariance,"se":r.standard_errors}).to_string();
+                f
+            } else {
+                panel.fit(spec)?
+            };
             let mut impacts = vec![];
             if let Some(count) = a.get(8) {
                 for j in 0..fit.p {
@@ -90,7 +187,10 @@ fn main() -> Output<()> {
                 }
             }
             println!(
-                r#"{{"observations":{},"balanced":{},"coef":{:?},"raw":{:?},"covariance":{:?},"sigma2":{},"variance_ratio":{},"impacts":[{}]}}"#,
+                r#"{{"robust":{},"condition_number":{},"log_likelihood":{},"observations":{},"balanced":{},"coef":{:?},"raw":{:?},"covariance":{:?},"sigma2":{},"variance_ratio":{},"impacts":[{}]}}"#,
+                robust,
+                fit.condition_number,
+                fit.log_likelihood,
                 fit.observations,
                 fit.balanced,
                 fit.coef,
@@ -109,7 +209,12 @@ fn main() -> Output<()> {
             let mut xy = vec![];
             let mut y = vec![];
             let mut x = vec![];
-            for r in data.chunks(width) {
+            let mut retained = vec![];
+            for (id, r) in data.chunks(width).enumerate() {
+                if r.iter().any(|v| v.is_nan()) {
+                    continue;
+                }
+                retained.push(id);
                 xy.push([r[0], r[1]]);
                 y.push(r[2]);
                 x.extend_from_slice(&r[3..])
@@ -131,8 +236,14 @@ fn main() -> Output<()> {
                 },
             )?;
             println!(
-                r#"{{"bandwidths":{:?},"sweeps":{},"converged":{},"coefficients":{:?},"residuals":{:?}}}"#,
-                fit.bandwidths, fit.sweeps, fit.converged, fit.coefficients, fit.residuals
+                r#"{{"retained_rows":{:?},"cv_loss":{:?},"bandwidths":{:?},"sweeps":{},"converged":{},"coefficients":{:?},"residuals":{:?}}}"#,
+                retained,
+                fit.cv_loss,
+                fit.bandwidths,
+                fit.sweeps,
+                fit.converged,
+                fit.coefficients,
+                fit.residuals
             );
         }
         Some("--help") => println!("{HELP}"),

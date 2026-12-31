@@ -74,6 +74,7 @@ pub struct LocalOptions {
 pub struct Surface {
     pub coefficients: Vec<f64>,
     pub bandwidths: Vec<usize>,
+    pub cv_loss: Vec<f64>,
     pub residuals: Vec<f64>,
     pub sweeps: usize,
     pub converged: bool,
@@ -153,10 +154,11 @@ impl Smoother<'_> {
         }
         sum
     }
-    fn bandwidth(&mut self, mut a: usize, mut b: usize) -> Result<usize> {
+    fn bandwidth(&mut self, mut a: usize, mut b: usize) -> Result<(usize, f64)> {
         let mut cache = vec![None; b + 1];
         let mut score = |k: usize| *cache[k].get_or_insert_with(|| self.loss(k));
-        while b - a > 6 {
+        let exhaustive = b - a <= 32;
+        while !exhaustive && b - a > 6 {
             let gap = ((b - a) as f64 * (3. - 5f64.sqrt()) / 2.).round() as usize;
             let (c, d) = (a + gap, b - gap);
             if score(c) < score(d) {
@@ -171,7 +173,7 @@ impl Smoother<'_> {
         if !score(k).is_finite() {
             return Err("unidentified local coefficient");
         }
-        Ok(k)
+        Ok((k, score(k)))
     }
 }
 /// Planar coordinates. Include a column of ones if an intercept is desired.
@@ -193,19 +195,42 @@ pub fn mgwr(xy: &[[f64; 2]], x: &[f64], y: &[f64], opt: LocalOptions) -> Result<
         return Err("invalid local inputs");
     }
     let p = x.len() / n;
+    rank_check(n, p, |i, j| x[i * p + j])?;
     let mut ids: Vec<_> = (0..n).collect();
     build(&mut ids, xy, 0);
-    let mut neighbors = Vec::with_capacity(n * width);
-    let mut heap = BinaryHeap::with_capacity(width);
-    for i in 0..n {
-        nearest(&ids, xy, i, 0, width, &mut heap);
-        let start = neighbors.len();
-        neighbors.extend(heap.drain());
-        neighbors[start..].sort_unstable();
+    let mut neighbors =
+        vec![Neighbor(0., 0); n.checked_mul(width).ok_or("neighbor count overflow")?];
+    let workers = if n >= 4096 {
+        std::thread::available_parallelism().map_or(1, |v| v.get().min(8))
+    } else {
+        1
+    };
+    let chunk = n.div_ceil(workers);
+    let query = |start: usize, block: &mut [Neighbor]| {
+        let mut heap = BinaryHeap::with_capacity(width);
+        for (j, row) in block.chunks_exact_mut(width).enumerate() {
+            nearest(&ids, xy, start + j, 0, width, &mut heap);
+            row.copy_from_slice(heap.as_slice());
+            heap.clear();
+            row.sort_unstable();
+        }
+    };
+    if workers == 1 {
+        query(0, &mut neighbors);
+    } else {
+        std::thread::scope(|scope| {
+            for (i, block) in neighbors.chunks_mut(chunk * width).enumerate() {
+                scope.spawn(move || query(i * chunk, block));
+            }
+        });
+    }
+    if neighbors.iter().any(|r| !(r.0 * 1.0000001).is_finite()) {
+        return Err("distance overflow");
     }
     let mut fit = Surface {
         coefficients: vec![0.; x.len()],
         bandwidths: vec![0; p],
+        cv_loss: vec![0.; p],
         residuals: y.to_vec(),
         sweeps: 0,
         converged: false,
@@ -230,7 +255,8 @@ pub fn mgwr(xy: &[[f64; 2]], x: &[f64], y: &[f64], opt: LocalOptions) -> Result<
                 tau: opt.quantile,
                 scratch,
             };
-            let k = s.bandwidth(opt.min_neighbors, width)?;
+            let (k, loss) = s.bandwidth(opt.min_neighbors, width)?;
+            fit.cv_loss[j] = loss;
             same &= fit.bandwidths[j] == k;
             fit.bandwidths[j] = k;
             for i in 0..n {

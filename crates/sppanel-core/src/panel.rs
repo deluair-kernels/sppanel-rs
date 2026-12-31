@@ -1,4 +1,6 @@
 use super::*;
+mod inference;
+pub use inference::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Model {
@@ -35,10 +37,12 @@ pub struct Fit {
     pub covariance: Vec<f64>,
     pub sigma2: f64,
     pub variance_ratio: f64,
+    pub condition_number: f64,
+    pub log_likelihood: f64,
 }
 const ORDER: usize = 256;
 /// Weighted traces of powers. Basis vectors give exact diagonals on small graphs.
-fn traces(w: &Weights, weights: &[f64]) -> Vec<f64> {
+pub(super) fn traces(w: &Weights, weights: &[f64]) -> Vec<f64> {
     let n = w.size();
     let exact = n <= 128;
     let runs = if exact { n } else { 64 };
@@ -73,12 +77,17 @@ fn traces(w: &Weights, weights: &[f64]) -> Vec<f64> {
     m
 }
 fn series(m: &[f64], r: f64) -> f64 {
-    m.iter().rev().fold(0., |s, x| s * r + x)
+    m.iter().rev().fold(0_f64, |s, x| s.mul_add(r, *x))
 }
 fn logdet(m: &[f64], r: f64) -> f64 {
     -r * (1..m.len()).rev().fold(0., |s, k| s * r + m[k] / k as f64)
 }
 
+struct Workspace {
+    gram: Vec<f64>,
+    normal: Vec<f64>,
+    beta: Vec<f64>,
+}
 struct Data {
     mask: Vec<bool>,
     n: usize,
@@ -89,6 +98,9 @@ struct Data {
     within: Vec<[f64; 3]>,
     between: Vec<(f64, Vec<[f64; 3]>)>,
     tr: Vec<f64>,
+    condition_number: f64,
+    cols: Vec<Vec<f64>>,
+    lags: Vec<Vec<f64>>,
 }
 impl Panel<'_> {
     fn prepare(&self, spec: Spec) -> Result<Data> {
@@ -105,15 +117,23 @@ impl Panel<'_> {
             return Err("missing initial period");
         }
         let mut cols = vec![vec![0.; len]; 1 + p + start];
-        let mut lags = cols.clone();
+        let mut lags = vec![
+            vec![0.; len];
+            match spec.model {
+                Model::Lag => 1,
+                Model::Durbin => 1 + p,
+                Model::Error => cols.len(),
+            }
+        ];
         let mut counts = vec![0.; n];
         let mut mask = vec![false; len];
         for i in 0..len {
-            if self.y[i].is_nan() {
-                continue;
+            let xs = &self.x[i * p..i * p + p];
+            if self.y[i].is_infinite() || xs.iter().any(|v| v.is_infinite()) {
+                return Err("infinite observation");
             }
-            if !self.y[i].is_finite() || !self.x[i * p..i * p + p].iter().all(|x| x.is_finite()) {
-                return Err("nonfinite observation");
+            if self.y[i].is_nan() || xs.iter().any(|v| v.is_nan()) {
+                continue;
             }
             if spec.dynamic && (i < n || self.y[i - n].is_nan()) {
                 continue;
@@ -173,13 +193,14 @@ impl Panel<'_> {
             }
         }
         if spec.model == Model::Durbin {
-            cols.splice(1 + p..1 + p, lags[1..=p].iter().cloned());
+            cols.splice(1 + p..1 + p, lags.drain(1..));
         }
         if df <= cols.len() as f64 {
             return Err("insufficient degrees of freedom");
         }
         // Accumulate centered cross-products as polynomials in the spatial parameter.
         let k = cols.len();
+        let mut design = nalgebra::DMatrix::zeros(len, k - 1);
         let mut within = vec![[0.; 3]; k * k];
         let mut between = std::collections::BTreeMap::new();
         let mut means = vec![[0.; 2]; k];
@@ -208,11 +229,25 @@ impl Panel<'_> {
                         0.
                     };
                     row[j] = [cols[j][a] - means[j][0], lag - means[j][1]];
+                    if j > 0 {
+                        design[(a, j - 1)] = if fe { row[j][0] } else { cols[j][a] };
+                    }
                 }
                 accumulate(&mut within, &row, 1.);
             }
         }
+        if fe {
+            for (j, col) in cols.iter().enumerate().skip(1) {
+                if design.column(j - 1).norm() <= 1e-12 * dot(col, col).sqrt() {
+                    return Err("time-invariant predictor in FE design");
+                }
+            }
+        }
+        let condition_number = scaled_condition(design)?;
         Ok(Data {
+            condition_number,
+            cols,
+            lags,
             mask,
             n,
             df,
@@ -224,16 +259,22 @@ impl Panel<'_> {
         })
     }
     pub fn fit(&self, spec: Spec) -> Result<Fit> {
-        let data = self.prepare(spec)?;
+        self.estimate(spec, &self.prepare(spec)?)
+    }
+    fn estimate(&self, spec: Spec, data: &Data) -> Result<Fit> {
         let balanced = data
             .counts
             .iter()
             .all(|&c| c as usize == self.y.len() / data.n - spec.dynamic as usize);
         let re = spec.effects == Effects::Random;
-        let evaluate = |rho, ratio| {
-            data.profile(rho, ratio, None)
-                .map_or(f64::INFINITY, |x| x.0)
-        };
+        let p = data.k - 1;
+        let workspace = std::cell::RefCell::new(Workspace {
+            gram: vec![0.; data.k * data.k],
+            normal: vec![0.; p * p],
+            beta: vec![0.; p],
+        });
+        let profile = |rho, ratio| data.profile(rho, ratio, &mut workspace.borrow_mut());
+        let evaluate = |rho, ratio| profile(rho, ratio).map_or(f64::INFINITY, |x| x.0);
         let ratio_at = |rho| {
             if !re {
                 return 0.;
@@ -245,31 +286,33 @@ impl Panel<'_> {
                 x
             }
         };
-        let rho = minimize(-0.9, 0.9, |r| evaluate(r, ratio_at(r)));
+        let rho = if !re && spec.model != Model::Error {
+            let a = profile(0., 0.)?.1;
+            let plus = profile(1., 0.)?.1;
+            let minus = profile(-1., 0.)?.1;
+            lag_root(
+                a,
+                (minus - plus) * 0.25,
+                (minus + plus) * 0.5 - a,
+                &data.tr,
+                data.df,
+            )?
+        } else {
+            minimize(-0.9, 0.9, |r| evaluate(r, ratio_at(r)))
+        };
         let ratio = ratio_at(rho);
-        let (_, mut raw, sigma2) = data.profile(rho, ratio, None)?;
+        let (objective, sigma2) = profile(rho, ratio)?;
+        let mut raw = workspace.into_inner().beta;
         if rho.abs() > 0.89999 || ratio > 18f64.exp_m1() * 0.99999 {
             return Err("optimum on search boundary");
         }
         raw.push(rho);
         let k = raw.len();
-        let mut params = raw.clone();
-        if ratio > 0. {
-            params.push(ratio.ln_1p())
-        }
-        let h = hessian(&params, |v| {
-            Ok(data
-                .profile(
-                    v[k - 1],
-                    if v.len() > k { v[k].exp_m1() } else { 0. },
-                    Some(&v[..k - 1]),
-                )?
-                .0)
-        })?;
-        let l = chol(h, params.len())?;
+        let dim = k + usize::from(ratio > 0.);
+        let l = chol(data.information(&raw, ratio, sigma2), dim)?;
         let mut covariance = vec![];
         for j in 0..k {
-            let mut e = vec![0.; params.len()];
+            let mut e = vec![0.; dim];
             e[j] = 1.;
             covariance.extend_from_slice(&solve(&l, e)[..k])
         }
@@ -281,7 +324,7 @@ impl Panel<'_> {
                 return Err("unstable temporal lag");
             }
             if !balanced {
-                let (dg, dr) = gap_score(self.w, &data, g, rho, spec.model == Model::Error);
+                let (dg, dr) = gap_score(self.w, data, g, rho, spec.model == Model::Error);
                 score[k - 2] = dg;
                 score[k - 1] = dr;
             } else if spec.model == Model::Error {
@@ -313,6 +356,8 @@ impl Panel<'_> {
             covariance,
             sigma2,
             variance_ratio: ratio,
+            condition_number: data.condition_number,
+            log_likelihood: -objective - 0.5 * data.df * (1. + std::f64::consts::TAU.ln()),
         })
     }
 }
@@ -336,10 +381,77 @@ fn accumulate(mat: &mut [[f64; 3]], row: &[[f64; 2]], weight: f64) {
     }
 }
 impl Data {
-    fn profile(&self, r: f64, q: f64, beta: Option<&[f64]>) -> Result<(f64, Vec<f64>, f64)> {
+    // Differentiate RSS/2 = v' G(rho,log(1+q)) v / 2 with v=(1,-beta).
+    // The last step profiles out the innovation variance.
+    fn information(&self, raw: &[f64], q: f64, sigma2: f64) -> Vec<f64> {
+        let k = self.k;
+        let dim = k + usize::from(q > 0.);
+        let r = raw[k - 1];
+        let mut h = vec![0.; dim * dim];
+        let mut g = vec![0.; dim];
+        let v = |i: usize| if i == 0 { 1. } else { -raw[i - 1] };
+        let mut add = |matrix: &[[f64; 3]], count: f64| {
+            let w = (1. + count * q).recip();
+            let u = count * (1. + q) * w;
+            for i in 0..k {
+                for j in 0..k {
+                    let [a, b, c] = matrix[i.max(j) * k + i.min(j)];
+                    let value = w * (a + r * (b + r * c));
+                    let dr = w * (b + 2. * r * c);
+                    let pair = 0.5 * v(i) * v(j);
+                    g[k - 1] += pair * dr;
+                    h[(k - 1) * dim + k - 1] += 2. * pair * w * c;
+                    if q > 0. {
+                        g[k] -= pair * u * value;
+                        h[k * dim + k - 1] -= pair * u * dr;
+                        h[k * dim + k] += pair * u * (2. * u - 1.) * value;
+                    }
+                    if i > 0 {
+                        g[i - 1] -= value * v(j);
+                        h[(k - 1) * dim + i - 1] -= dr * v(j);
+                        if q > 0. {
+                            h[k * dim + i - 1] += u * value * v(j);
+                        }
+                        if j > 0 {
+                            h[(i - 1) * dim + j - 1] += value;
+                        }
+                    }
+                }
+            }
+        };
+        add(&self.within, 0.);
+        for (c, m) in &self.between {
+            add(m, *c);
+        }
+        for i in 0..dim {
+            for j in 0..=i {
+                let cell = &mut h[i * dim + j];
+                *cell = (*cell - 2. * g[i] * g[j] / (sigma2 * self.df)) / sigma2;
+            }
+        }
+        h[(k - 1) * dim + k - 1] += (2..self.tr.len())
+            .rev()
+            .fold(0., |s, j| s * r + (j - 1) as f64 * self.tr[j]);
+        if q > 0. {
+            for c in &self.counts {
+                let u = c * (1. + q) / (1. + c * q);
+                h[k * dim + k] += 0.5 * u * (1. - u);
+            }
+        }
+        h
+    }
+
+    fn profile(&self, r: f64, q: f64, work: &mut Workspace) -> Result<(f64, f64)> {
         let k = self.k;
         let eval = |v: &[f64; 3]| v[0] + r * (v[1] + r * v[2]);
-        let mut gram: Vec<_> = self.within.iter().map(eval).collect();
+        let Workspace {
+            gram,
+            normal: a,
+            beta: b,
+        } = work;
+        for (v, m) in gram.iter_mut().zip(&self.within) {
+            *v = eval(m);
+        }
         for (c, m) in &self.between {
             for (v, z) in gram.iter_mut().zip(m) {
                 *v += eval(z) / (1. + q * c)
@@ -351,19 +463,15 @@ impl Data {
             self.counts.iter().map(|c| (q * c).ln_1p()).sum()
         };
         let p = k - 1;
-        let b = if let Some(v) = beta {
-            v.to_vec()
-        } else {
-            let mut a = vec![0.; p * p];
-            let mut rhs = vec![0.; p];
-            for j in 1..k {
-                rhs[j - 1] = gram[j * k];
-                for h in 1..=j {
-                    a[(j - 1) * p + h - 1] = gram[j * k + h]
-                }
+
+        for j in 1..k {
+            b[j - 1] = gram[j * k];
+            for h in 1..=j {
+                a[(j - 1) * p + h - 1] = gram[j * k + h]
             }
-            solve(&chol(a, p)?, rhs)
-        };
+        }
+        factor(a, p)?;
+        substitute(a, b);
         let mut rss = gram[0];
         for j in 1..k {
             rss += b[j - 1]
@@ -371,46 +479,12 @@ impl Data {
                     + 2. * (dot(&gram[j * k + 1..j * k + j], &b[..j - 1]) - gram[j * k]));
         }
         let var = rss / self.df;
-        if !var.is_finite() || var <= 0. {
+        if !var.is_finite() || var <= 0. || rss <= gram[0] * 1e-13 {
             return Err("invalid residual variance");
         }
-        Ok((
-            0.5 * (self.df * var.ln() + det) - logdet(&self.tr, r),
-            b,
-            var,
-        ))
+        Ok((0.5 * (self.df * var.ln() + det) - logdet(&self.tr, r), var))
     }
 }
-fn hessian(x: &[f64], f: impl Fn(&[f64]) -> Result<f64>) -> Result<Vec<f64>> {
-    let k = x.len();
-    let mut h = vec![0.; k * k];
-    let mut v = x.to_vec();
-    let f0 = f(x)?;
-    for i in 0..k {
-        let a = 1e-4 * (1. + x[i].abs());
-        v[i] = x[i] + a;
-        let plus = f(&v)?;
-        v[i] = x[i] - a;
-        h[i * k + i] = (plus + f(&v)? - 2. * f0) / (a * a);
-        v[i] = x[i];
-        for j in 0..i {
-            let b = 1e-4 * (1. + x[j].abs());
-            let mut s = 0.;
-            for u in [-1., 1.] {
-                for w in [-1., 1.] {
-                    v[i] = x[i] + a * u;
-                    v[j] = x[j] + b * w;
-                    s += u * w * f(&v)?;
-                }
-            }
-            v[i] = x[i];
-            v[j] = x[j];
-            h[i * k + j] = s / (4. * a * b);
-        }
-    }
-    Ok(h)
-}
-
 #[derive(Debug)]
 pub struct Impacts {
     /// Entries in direct, indirect, total order.
@@ -589,4 +663,32 @@ fn gap_score(w: &Weights, data: &Data, g: f64, r: f64, error: bool) -> (f64, f64
     }
     let scale = if exact { 1. } else { 1. / runs as f64 };
     (dg * scale, dr * scale)
+}
+
+// The profiled RSS of a fixed-design FE lag model is a - 2 b rho + c rho².
+pub(super) fn lag_root(a: f64, b: f64, c: f64, tr: &[f64], df: f64) -> Result<f64> {
+    let (mut lo, mut hi) = (-0.9, 0.9);
+    for _ in 0..48 {
+        let r = (lo + hi) * 0.5;
+        let rss = a - r * (2. * b - r * c);
+        // Evaluate four interleaved polynomials to break the Horner dependency chain.
+        let mut h = [0_f64; 4];
+
+        let r4 = (r * r) * (r * r);
+        for block in tr[1..].as_chunks::<4>().0.iter().rev() {
+            for j in 0..4 {
+                h[j] = h[j].mul_add(r4, block[j]);
+            }
+        }
+        if df * (b - r * c) > rss * series(&h, r) {
+            lo = r;
+        } else {
+            hi = r;
+        }
+    }
+    let r = (lo + hi) * 0.5;
+    if r.abs() > 0.89999 {
+        return Err("optimum on search boundary");
+    }
+    Ok(r)
 }
